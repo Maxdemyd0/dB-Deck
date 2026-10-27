@@ -53,4 +53,25 @@ inline double toneAmplitude(const std::vector<float>& stereo, int channel, doubl
     return n ? 2.0 * std::sqrt(std::max(power, 0.0)) / n : 0.0;
 }
 
+// Strongest tone between loHz and hiHz: a 1 Hz Goertzel sweep refined to
+// 0.05 Hz. Unlike zero crossings, other audio mixed in elsewhere in the
+// spectrum does not move it. Returns {frequency, amplitude}.
+struct TonePeak {
+    double hz = 0;
+    double amplitude = 0;
+};
+inline TonePeak findTone(const std::vector<float>& stereo, int channel, double rate, double loHz, double hiHz) {
+    TonePeak best;
+    for (double hz = loHz; hz <= hiHz; hz += 1.0) {
+        const double a = toneAmplitude(stereo, channel, rate, hz);
+        if (a > best.amplitude) best = {hz, a};
+    }
+    const double centre = best.hz;
+    for (double hz = centre - 1.0; hz <= centre + 1.0; hz += 0.05) {
+        const double a = toneAmplitude(stereo, channel, rate, hz);
+        if (a > best.amplitude) best = {hz, a};
+    }
+    return best;
+}
+
 }  // namespace testsig

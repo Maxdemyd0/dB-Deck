@@ -607,19 +607,88 @@ TEST("win: virtual cable carries real PCM from its playback side to its recordin
     mixer.publish(compileGraph(p, reg, ctx, mixer.nextEpoch()));
     mixer.setClockRunning(true);
     rs->startMaster(&mixer);
+    // Pull on a wall-clock schedule (what the engine's render clock does) rather
+    // than a fixed block per sleep: Windows sleeps jitter, so fixed blocks land
+    // in bursts against the cable's packets and run the ring dry. An underrun
+    // emits silence and re-primes; the gap adds time but no zero crossings,
+    // which skews the frequency estimate and the Goertzel amplitude. Measure a
+    // 1 s window once the stream has settled and the tone is arriving, and
+    // start the window over if it has a glitch (capture underrun/resync, or a
+    // dropout in the signal from the render side). A path that never carries
+    // the tone, or keeps glitching, still fails at the deadline.
+    constexpr size_t kWindow = 48000;
     std::vector<float> got, block(480 * 2);
-    for (int i = 0; i < 200; ++i) {  // 2 s
-        std::this_thread::sleep_for(10ms);
-        cap->stream()->pull(block.data(), 480);
-        if (i > 80) got.insert(got.end(), block.begin(), block.end());
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto deadline = t0 + 10s;
+    auto settleUntil = t0 + 1s;
+    uint64_t pulled = 0, glitches = 0;
+    double segSq = 0;
+    size_t segN = 0;
+    AdaptiveStreamStats base;
+    bool clean = false;
+    // sleep_for rounds up to the 15.6 ms timer tick; a high-resolution timer
+    // keeps each pull near 1 ms of audio, as smooth as a real consumer.
+    UniqueHandle tick(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
+    while (std::chrono::steady_clock::now() < deadline) {
+        LARGE_INTEGER rel{};
+        rel.QuadPart = -10000;  // 1 ms, in 100 ns units
+        if (tick.get() && SetWaitableTimer(tick.get(), &rel, 0, nullptr, nullptr, FALSE))
+            WaitForSingleObject(tick.get(), INFINITE);
+        else
+            std::this_thread::sleep_for(1ms);
+        const auto now = std::chrono::steady_clock::now();
+        const uint64_t due = static_cast<uint64_t>(std::chrono::duration<double>(now - t0).count() * 48000.0);
+        while (pulled < due) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(due - pulled, 480));
+            if (got.empty()) base = cap->stream()->stats();  // window starts with this pull
+            cap->stream()->pull(block.data(), n);
+            pulled += n;
+            if (now < settleUntil) continue;
+            // Level per 10 ms: the cable is often the default device, so other
+            // system audio can mix in and a dropout need not be digital silence.
+            bool dropout = false;
+            for (size_t i = 0; i < n; ++i) {
+                segSq += static_cast<double>(block[i * 2]) * block[i * 2];
+                if (++segN == 480) {
+                    if (std::sqrt(segSq / segN) < 0.035) dropout = true;  // a 0.1 sine is 0.0707 RMS
+                    segSq = 0;
+                    segN = 0;
+                }
+            }
+            const AdaptiveStreamStats s = cap->stream()->stats();
+            if (dropout || s.starving || s.underruns != base.underruns || s.resyncs != base.resyncs) {
+                // Only count a restart once the tone has arrived; before that
+                // the render side is still starting up.
+                if (got.size() > 480 * 2) ++glitches;
+                got.clear();
+                segSq = 0;
+                segN = 0;
+                base = s;
+                settleUntil = now + 200ms;
+                continue;
+            }
+            got.insert(got.end(), block.begin(), block.begin() + n * 2);
+        }
+        if (got.size() >= kWindow * 2) {
+            clean = true;
+            break;
+        }
     }
     rs->stop();
     mixer.setClockRunning(false);
     cap->stop();
-    const double amp = testsig::toneAmplitude(got, 0, 48000, 1000);
-    const double freq = testsig::estimateFrequency(got, 0, 48000);
-    std::cout << "       through the cable: 1 kHz amplitude " << amp << " (sent 0.1), frequency " << freq
-              << " Hz, capture underruns " << cap->stream()->stats().underruns << "\n";
+    // The stream's drift controller may resample up to 0.5% off nominal while
+    // it settles, so the tone can arrive a few Hz from 1 kHz; over a 1 s window
+    // a Goertzel bin is ~1 Hz wide. And the cable is often the default device,
+    // so other system audio may be mixed in, which throws off a zero-crossing
+    // estimate. Find the strongest tone near 1 kHz and check where it is.
+    const testsig::TonePeak peak = testsig::findTone(got, 0, 48000, 900, 1100);
+    const double amp = peak.amplitude;
+    const double freq = peak.hz;
+    std::cout << "       through the cable: tone amplitude " << amp << " (sent 0.1), frequency " << freq
+              << " Hz, window RMS " << testsig::rms(got, 0) << " (tone alone 0.0707), capture underruns "
+              << cap->stream()->stats().underruns << ", glitched windows restarted " << glitches << "\n";
+    CHECK(clean);  // a glitch-free second within 10 s
     CHECK(amp > 0.08 && amp < 0.12);
     CHECK_NEAR(freq, 1000, 10);
 }
