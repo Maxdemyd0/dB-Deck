@@ -215,10 +215,14 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Closing the window minimizes to the tray; audio keeps running.
+            // The window's X never closes the app. The UI asks whether to hide to the
+            // tray or turn dB-Deck off; a second X while that question is open hides it.
+            // If the UI isn't running (still loading, crashed), just hide to the tray.
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.hide();
+                if window.emit("close-requested", ()).is_err() {
+                    let _ = window.hide();
+                }
             }
         })
         .run(tauri::generate_context!())

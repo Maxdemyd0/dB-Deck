@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useRef, useState } from "react";
 import type { View } from "./components/ChannelStrip";
 import { Icon } from "./components/Icon";
@@ -41,6 +42,8 @@ export function App() {
   const [view, setViewState] = useState<View>(() => readPref<View>("dbdeck.view", "simple"));
   const [theme, setThemeState] = useState<"dark" | "light">(() => readPref("dbdeck.theme", "dark"));
   const [confirmExit, setConfirmExit] = useState(false);
+  const [closePrompt, setClosePrompt] = useState(false);
+  const closePromptRef = useRef(false);
   const [collapsed, setCollapsed] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -64,9 +67,21 @@ export function App() {
     if (!inTauri) return;
     const u1 = listen<string>("navigate", (e) => setPage(e.payload as Page));
     const u2 = listen("confirm-exit", () => setConfirmExit(true));
+    // Window X: ask first; X again while the question is open just hides to the tray.
+    const u3 = listen("close-requested", () => {
+      if (closePromptRef.current) {
+        closePromptRef.current = false;
+        setClosePrompt(false);
+        void getCurrentWindow().hide();
+      } else {
+        closePromptRef.current = true;
+        setClosePrompt(true);
+      }
+    });
     return () => {
       void u1.then((f) => f());
       void u2.then((f) => f());
+      void u3.then((f) => f());
     };
   }, []);
 
@@ -166,6 +181,7 @@ export function App() {
       </main>
       <Toasts />
       {confirmExit && <ExitDialog state={state} onClose={() => setConfirmExit(false)} />}
+      {closePrompt && <CloseDialog onClose={() => (closePromptRef.current = false, setClosePrompt(false))} />}
     </div>
   );
 }
@@ -294,6 +310,31 @@ function InUseBanner({ state }: { state: EngineState }) {
         </button>
       )}
     </div>
+  );
+}
+
+/** Shown when the window's X is clicked. */
+function CloseDialog({ onClose }: { onClose: () => void }) {
+  const hide = () => {
+    onClose();
+    void getCurrentWindow().hide();
+  };
+  const turnOff = () => void invoke("exit_app", { stopEngine: true }).catch(() => {});
+  return (
+    <Modal
+      title="Close dB-Deck?"
+      onClose={onClose}
+      actions={
+        <>
+          <button className="btn primary" autoFocus onClick={hide}>Hide to tray</button>
+          <button className="btn danger solid" onClick={turnOff}>Turn off</button>
+        </>
+      }
+    >
+      <p className="muted" style={{ margin: "4px 0 0" }}>
+        Hiding keeps your audio running in the tray. Turning off stops the audio engine, so mics, virtual cables and routed apps go silent.
+      </p>
+    </Modal>
   );
 }
 
