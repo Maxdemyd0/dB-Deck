@@ -119,6 +119,7 @@ struct LoopbackRecorder {
     DeviceFormat fmt;
     std::vector<float> samples;   // stereo
     std::vector<double> frameTimes;  // QPC seconds for each captured packet's first frame, per frame index
+    std::vector<size_t> discontinuities;  // frame index of each glitched packet after the first
     std::thread thread;
     std::atomic<bool> stop{false};
 
@@ -146,6 +147,8 @@ struct LoopbackRecorder {
                     DWORD flags;
                     UINT64 qpc = 0;
                     if (FAILED(capture->GetBuffer(&data, &frames, &flags, nullptr, &qpc))) break;
+                    if ((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) && !samples.empty())
+                        discontinuities.push_back(samples.size() / 2);
                     if (frames > tmp.size() / 2) tmp.resize(frames * 2);
                     if (flags & AUDCLNT_BUFFERFLAGS_SILENT) std::fill(tmp.begin(), tmp.begin() + frames * 2, 0.0f);
                     else deviceToStereo(data, frames, fmt, tmp.data());
@@ -281,28 +284,64 @@ TEST("win: engine renders real PCM to a playback endpoint (verified by loopback,
     mixer.publish(compileGraph(p, reg, ctx, mixer.nextEpoch()));
     mixer.setClockRunning(true);
     rs->startMaster(&mixer);
-    std::this_thread::sleep_for(1500ms);
+    std::this_thread::sleep_for(2000ms);  // 1.8 s of tone: room to skip a glitched window
     rs->stop();
     mixer.setClockRunning(false);
     rec.finish();
 
     CHECK(rs->status() != StreamStatus::Failed);
     CHECK(!rec.samples.empty());
-    // Find onset in the loopback capture.
+    // Loopback records everything played to the endpoint, and other apps may be
+    // playing there too, so a level threshold can fire before the tone (or on
+    // the first sample). Look for the tone itself: slide a 10 ms Goertzel at
+    // 1 kHz (other audio leaks into it far less than into a level) and take
+    // the first window that is at least half tone and followed by a full-tone
+    // window. Its middle is the onset, to within the 0.5 ms hop. A tone already
+    // present in the first window means no onset was seen.
+    const double rate = rec.fmt.sampleRate;
+    const size_t frames = rec.samples.size() / 2;
+    const size_t win = static_cast<size_t>(rate / 100), hop = win / 20;
+    auto toneIn = [&](size_t at, size_t n) {
+        std::vector<float> seg(rec.samples.begin() + at * 2, rec.samples.begin() + (at + n) * 2);
+        return testsig::toneAmplitude(seg, 0, rate, 1000);
+    };
     size_t onsetIdx = 0;
-    for (size_t i = 0; i < rec.samples.size() / 2; ++i)
-        if (std::fabs(rec.samples[i * 2]) > 0.02f) {
-            onsetIdx = i;
+    for (size_t at = 0; at + 2 * win <= frames; at += hop)
+        if (toneIn(at, win) >= 0.05 && toneIn(at + win, win) >= 0.08) {
+            if (at > 0) onsetIdx = at + win / 2;
             break;
         }
     CHECK(onsetIdx > 0);
-    std::vector<float> tail(rec.samples.begin() + (onsetIdx + 4800) * 2,
-                            rec.samples.begin() + std::min(rec.samples.size() / 2, onsetIdx + 4800 + 24000) * 2);
-    const double amp = testsig::toneAmplitude(tail, 0, rec.fmt.sampleRate, 1000);
-    const double freq = testsig::estimateFrequency(tail, 0, rec.fmt.sampleRate);
+    // Measure a 0.5 s window from 100 ms after the onset, moving it past any
+    // glitch: a capture discontinuity, or a 10 ms block where the tone drops
+    // below half its level. Then find the strongest tone near 1 kHz, which
+    // other audio mixed in elsewhere in the spectrum does not move (zero
+    // crossings read 1.4-1.5 kHz with it).
+    const size_t len = static_cast<size_t>(rate / 2);
+    size_t start = onsetIdx + static_cast<size_t>(rate / 10), glitches = 0;
+    bool clean = false;
+    while (!clean && start + len <= frames) {
+        size_t bad = 0;
+        for (size_t d : rec.discontinuities)
+            if (d >= start && d < start + len) bad = d + 1;
+        for (size_t b = start; !bad && b + win <= start + len; b += win)
+            if (toneIn(b, win) < 0.05) bad = b + win;
+        if (bad) {
+            start = bad;
+            ++glitches;
+        } else {
+            clean = true;
+        }
+    }
+    CHECK(clean);  // a glitch-free half second in the recording
+    std::vector<float> tail(rec.samples.begin() + start * 2, rec.samples.begin() + (start + len) * 2);
+    const testsig::TonePeak peak = testsig::findTone(tail, 0, rate, 900, 1100);
+    const double amp = peak.amplitude;
+    const double freq = peak.hz;
     const double latencyMs = (rec.frameTimes[onsetIdx] - tone->onset_.load()) * 1000.0;
-    std::cout << "       loopback 1 kHz amplitude " << amp << " (expected 0.1), frequency " << freq
-              << " Hz, render latency " << latencyMs << " ms (engine buffer " << rs->latencyMs() << " ms)\n";
+    std::cout << "       loopback tone amplitude " << amp << " (expected 0.1), frequency " << freq
+              << " Hz, window RMS " << testsig::rms(tail, 0) << " (tone alone 0.0707), glitched windows skipped "
+              << glitches << ", render latency " << latencyMs << " ms (engine buffer " << rs->latencyMs() << " ms)\n";
     CHECK_NEAR(freq, 1000, 10);
     CHECK(amp > 0.05 && amp < 0.15);
     CHECK(latencyMs > 0 && latencyMs < 100);
