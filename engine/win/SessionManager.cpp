@@ -125,6 +125,14 @@ void SessionManager::refresh(const std::vector<DeviceInfo>& devices, uint32_t ow
         }
     }
 
+    // Release every session interface from the last pass before enumerating
+    // again: while any is still held, each GetSessionEnumerator leaks about
+    // 20 KB inside Windows (about 1 MB a minute at one pass per second).
+    for (auto& [k, e] : entries_) {
+        e.control.Reset();
+        e.volume.Reset();
+        e.meter.Reset();
+    }
     std::map<std::string, Entry> next;
     for (auto& [devId, ep] : endpoints_) {
         ComPtr<IAudioSessionEnumerator> en;
@@ -144,11 +152,11 @@ void SessionManager::refresh(const std::vector<DeviceInfo>& devices, uint32_t ow
             const std::string key = toUtf8(inst.get());
 
             Entry e;
-            if (auto old = entries_.find(key); old != entries_.end()) e = old->second;
+            e.control = c2;
+            c.As(&e.volume);
+            c.As(&e.meter);
+            if (auto old = entries_.find(key); old != entries_.end()) e.info = old->second.info;
             else {
-                e.control = c2;
-                c.As(&e.volume);
-                c.As(&e.meter);
                 DWORD pid = 0;
                 c2->GetProcessId(&pid);
                 e.info.key = key;
