@@ -34,6 +34,7 @@ No account. No subscription. No telemetry.
 - **Import from Voicemeeter.** Turns your Voicemeeter Standard, Banana or Potato settings into a dB-Deck profile. If Voicemeeter is still running and holding a device, dB-Deck tells you and can close it for you.
 - **Runs in the tray.** Closing the window keeps audio running. It can start with Windows.
 - **Safe by design.** It rejects routing loops and feedback, and never plays a captured app twice on the same device.
+- **Agent control (MCP).** Coding agents such as Claude Code can read the mixer, measure real levels and change levels and routing through the same engine commands as the app. See [docs/MCP.md](docs/MCP.md).
 
 ## Install
 
@@ -139,6 +140,7 @@ The Windows integration tests use real audio devices. See [docs/TESTING.md](docs
 | `apps/desktop/` | Tauri 2 app: Rust shell and React/TypeScript UI |
 | `driver/windows/` | Optional virtual cable driver (WDK) |
 | `shared/` | IPC protocol reference and config schema |
+| `tools/mcp/` | MCP server for coding agents (TypeScript) |
 | `docs/` | Architecture, audio engine, decisions, testing |
 
 ## License

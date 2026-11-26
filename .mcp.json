@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "dbd": {
+      "command": "node",
+      "args": ["tools/mcp/dist/server.mjs"]
+    }
+  }
+}
