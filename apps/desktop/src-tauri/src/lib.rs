@@ -7,7 +7,9 @@ mod engine;
 
 use engine::EngineClient;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -17,6 +19,39 @@ struct AppState {
     engine: Arc<EngineClient>,
     tray: Mutex<Option<TrayIcon>>,
     tray_signature: Mutex<String>,
+    /// Counts `ui_ack` calls: proof the page is alive and handling events.
+    ui_acks: Arc<AtomicU64>,
+}
+
+#[tauri::command]
+fn ui_ack(state: State<'_, AppState>) {
+    state.ui_acks.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Sends `event` to the UI. If the page doesn't acknowledge it within 1.5 s
+/// (it crashed or hung), runs `fallback` so the shell still responds.
+fn emit_or_fallback(app: &AppHandle, event: &str, fallback: impl FnOnce(&AppHandle) + Send + 'static) {
+    let acks = app.state::<AppState>().ui_acks.clone();
+    let before = acks.load(Ordering::SeqCst);
+    if app.emit(event, ()).is_err() {
+        fallback(app);
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        if acks.load(Ordering::SeqCst) == before {
+            fallback(&app);
+        }
+    });
+}
+
+/// Hides the window and reloads its page, which recovers a crashed or hung UI.
+fn hide_and_reload(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+        let _ = w.reload();
+    }
 }
 
 #[tauri::command]
@@ -59,6 +94,14 @@ fn show_main(app: &AppHandle) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+    }
+    // Once the page has loaded, check it still answers; reload it if not.
+    if app.state::<AppState>().ui_acks.load(Ordering::SeqCst) > 0 {
+        emit_or_fallback(app, "ui-ping", |app| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.reload();
+            }
+        });
     }
 }
 
@@ -153,8 +196,9 @@ fn handle_menu(app: &AppHandle, id: &str) {
         }
         "exit" => {
             // The UI explains what stops working and asks for confirmation.
+            // If the UI can't ask, quit the window and leave the engine (and audio) running.
             show_main(app);
-            let _ = app.emit("confirm-exit", ());
+            emit_or_fallback(app, "confirm-exit", |app| app.exit(0));
         }
         "mute_all" => {
             let muted = engine
@@ -187,8 +231,13 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
         // Global hotkeys: registered and handled by the UI, which keeps running while hidden in the tray.
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .manage(AppState { engine: engine.clone(), tray: Mutex::new(None), tray_signature: Mutex::new(String::new()) })
-        .invoke_handler(tauri::generate_handler![engine_request, engine_status, exit_app, set_autostart, get_autostart])
+        .manage(AppState {
+            engine: engine.clone(),
+            tray: Mutex::new(None),
+            tray_signature: Mutex::new(String::new()),
+            ui_acks: Arc::new(AtomicU64::new(0)),
+        })
+        .invoke_handler(tauri::generate_handler![engine_request, engine_status, exit_app, set_autostart, get_autostart, ui_ack])
         .setup(move |app| {
             let handle = app.handle().clone();
             let menu = build_tray_menu(&handle, None)?;
@@ -217,12 +266,11 @@ pub fn run() {
         .on_window_event(|window, event| {
             // The window's X never closes the app. The UI asks whether to hide to the
             // tray or turn dB-Deck off; a second X while that question is open hides it.
-            // If the UI isn't running (still loading, crashed), just hide to the tray.
+            // If the UI doesn't answer (still loading, crashed, hung), hide to the
+            // tray and reload the page.
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                if window.emit("close-requested", ()).is_err() {
-                    let _ = window.hide();
-                }
+                emit_or_fallback(window.app_handle(), "close-requested", hide_and_reload);
             }
         })
         .run(tauri::generate_context!())

@@ -65,10 +65,16 @@ export function App() {
 
   useEffect(() => {
     if (!inTauri) return;
+    // The shell waits for this acknowledgement; without it (page crashed or
+    // hung) it hides or exits by itself, so the app can always be closed.
+    const ack = () => void invoke("ui_ack").catch(() => {});
+    ack();
     const u1 = listen<string>("navigate", (e) => setPage(e.payload as Page));
-    const u2 = listen("confirm-exit", () => setConfirmExit(true));
+    const u2 = listen("confirm-exit", () => (ack(), setConfirmExit(true)));
+    const u4 = listen("ui-ping", ack);
     // Window X: ask first; X again while the question is open just hides to the tray.
     const u3 = listen("close-requested", () => {
+      ack();
       if (closePromptRef.current) {
         closePromptRef.current = false;
         setClosePrompt(false);
@@ -82,6 +88,7 @@ export function App() {
       void u1.then((f) => f());
       void u2.then((f) => f());
       void u3.then((f) => f());
+      void u4.then((f) => f());
     };
   }, []);
 
