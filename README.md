@@ -141,6 +141,7 @@ The Windows integration tests use real audio devices. See [docs/TESTING.md](docs
 | `driver/windows/` | Optional virtual cable driver (WDK) |
 | `shared/` | IPC protocol reference and config schema |
 | `tools/mcp/` | MCP server for coding agents (TypeScript) |
+| `apps/native/` | Experimental native UI (Rust, egui): the same window without WebView2. See [docs/NATIVE.md](docs/NATIVE.md) |
 | `docs/` | Architecture, audio engine, decisions, testing |
 
 ## License

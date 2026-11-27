@@ -1,0 +1,24 @@
+// The exe's icon (Explorer, taskbar pins, shortcuts) and version info.
+1 ICON "../desktop/src-tauri/icons/icon.ico"
+
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "dB-Deck (native)"
+      VALUE "ProductName", "dB-Deck"
+      VALUE "FileVersion", "1.0.0"
+      VALUE "ProductVersion", "1.0.0"
+      VALUE "LegalCopyright", "MIT License"
+      VALUE "OriginalFilename", "dbdeck-native.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
